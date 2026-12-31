@@ -70,6 +70,7 @@ from vllm.v1.kv_offload.cpu.common import (
 )
 from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering import spec as tiering_spec_module
+from vllm.v1.kv_offload.tiering.admission.unbounded import UnboundedAdmission
 from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
@@ -1096,6 +1097,15 @@ def test_factory_forwards_access_mode_to_example_tier():
         tier.shutdown()
 
 
+class RecordingAdmission(UnboundedAdmission):
+    def __init__(self):
+        self.snapshots = []
+
+    def admit_promotion(self, req_id, num_chunks, own_reserved_chunks, pins):
+        self.snapshots.append((req_id, num_chunks, own_reserved_chunks, pins))
+        return True
+
+
 class TestTieringOffloadingManager:
     """Tests for TieringOffloadingManager."""
 
@@ -1122,11 +1132,13 @@ class TestTieringOffloadingManager:
             tier_type="example",
         )
 
+        self.admission = RecordingAdmission()
         # Create tiered manager
         self.manager = TieringOffloadingManager(
             lock=manager_lock,
             primary_tier=self.primary_tier,
             secondary_tiers=[self.secondary_tier1, self.secondary_tier2],
+            admission_policy=self.admission,
         )
 
     def _simulate_on_schedule_end(
@@ -1772,6 +1784,70 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(first, [16, 32, 48], _CTX) is not None
         assert self.manager.commit_hits(second, [16, 32, 48], other) is None
         assert self.manager.commit_hits(second[:2], [16, 32], other) is not None
+
+    def test_shrinking_plan_retains_reservation_until_release(self, manager_setup):
+        keys = to_keys(range(3))
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        self._commit_promotion(keys)
+        assert self.manager.commit_hits(keys[:1], [16], _CTX) is not None
+
+        other_key = to_keys([3])[0]
+        other = ReqContext(req_id="other")
+        self._start_request(other)
+        self.secondary_tier1.chunks[other_key] = True
+        self._commit_promotion([other_key], other)
+        _, requested, own, pins = self.admission.snapshots[-1]
+        assert (requested, own, pins.reserved_chunks, pins.reserved_requests) == (
+            1,
+            0,
+            3,
+            1,
+        )
+
+    def test_capacity_rejection_releases_reservation(self, manager_setup):
+        first, second = to_keys(range(3)), to_keys(range(3, 6))
+        for key in first + second:
+            self.secondary_tier1.chunks[key] = True
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+        assert self.manager.commit_hits(first, positions_for(first), _CTX) is not None
+        assert self.manager.commit_hits(second, positions_for(second), other) is None
+        assert self.manager.commit_hits(second[:2], [16, 32], other) is not None
+        _, _, own, pins = self.admission.snapshots[-1]
+        assert (own, pins.reserved_chunks, pins.reserved_requests) == (0, 3, 1)
+
+    def test_finished_request_releases_reservation(self, manager_setup):
+        keys = to_keys(range(2))
+        self._start_request()
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._commit_promotion(keys)
+        self.manager.on_request_finished(_CTX)
+        other_key = to_keys([2])[0]
+        other = ReqContext(req_id="other")
+        self._start_request(other)
+        self.secondary_tier1.chunks[other_key] = True
+        self._commit_promotion([other_key], other)
+        _, _, own, pins = self.admission.snapshots[-1]
+        assert (own, pins.reserved_chunks, pins.reserved_requests) == (0, 0, 0)
+
+    def test_unscheduled_plan_retains_budget_after_unpin(self, manager_setup):
+        keys = to_keys(range(2))
+        self._start_request()
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._commit_promotion(keys)
+        self._simulate_on_schedule_end()
+        other_key = to_keys([2])[0]
+        other = ReqContext(req_id="other")
+        self._start_request(other)
+        self.secondary_tier1.chunks[other_key] = True
+        self._commit_promotion([other_key], other)
+        _, _, own, pins = self.admission.snapshots[-1]
+        assert (own, pins.reserved_chunks, pins.reserved_requests) == (0, 2, 1)
 
     def test_refused_recommit_drops_the_plans_queued_promotions(self, manager_setup):
         """A refused re-commit drops the promotions the plan queued, so their
